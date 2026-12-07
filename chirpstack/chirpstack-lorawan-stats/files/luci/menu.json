@@ -1,0 +1,13 @@
+{
+	"admin/chirpstack/lorawan-stats": {
+		"title": "LoRaWAN Statistics",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "chirpstack/lorawan-stats"
+		},
+		"depends": {
+			"acl": [ "luci-app-chirpstack-lorawan-stats" ]
+		}
+	}
+}

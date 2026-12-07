@@ -3,9 +3,12 @@ use std::process::exit;
 
 use anyhow::Result;
 
+mod airtime;
 mod collectd;
 mod daemon;
+mod history;
 mod proto;
+mod rpcd;
 mod state;
 
 const DEFAULT_SOCKET_DIR: &str = "/tmp";
@@ -18,6 +21,8 @@ Commands:
              files (must run as a user that can access the Concentratord sockets)
   collectd   Print the state files using the collectd exec plugin protocol
   print      Print the state files
+  rpcd       rpcd exec plugin protocol (list / call <method>), used by the
+             LuCI LoRaWAN dashboard
 
 Options:
   --socket-dir <DIR>  Directory containing the Concentratord IPC sockets [default: /tmp]
@@ -34,6 +39,7 @@ fn main() {
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut command: Option<String> = None;
+    let mut command_args: Vec<String> = Vec::new();
     let mut socket_dir = PathBuf::from(DEFAULT_SOCKET_DIR);
     let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
 
@@ -50,6 +56,9 @@ fn run() -> Result<()> {
                 return Ok(());
             }
             _ if command.is_none() && !arg.starts_with('-') => command = Some(arg),
+            _ if command.as_deref() == Some("rpcd") && !arg.starts_with('-') => {
+                command_args.push(arg)
+            }
             _ => {
                 eprint!("Unexpected argument: {}\n\n{}", arg, USAGE);
                 exit(2);
@@ -61,6 +70,7 @@ fn run() -> Result<()> {
         Some("daemon") => daemon::run(&socket_dir, &state_dir),
         Some("collectd") => collectd::run(&state_dir),
         Some("print") => print(&state_dir),
+        Some("rpcd") => rpcd::run(&command_args, &state_dir),
         _ => {
             eprint!("{}", USAGE);
             exit(2);
@@ -69,15 +79,9 @@ fn run() -> Result<()> {
 }
 
 fn print(state_dir: &std::path::Path) -> Result<()> {
-    let mut entries: Vec<_> = std::fs::read_dir(state_dir)?
-        .filter_map(|e| e.ok())
-        .filter(|e| !e.file_name().to_string_lossy().ends_with(".tmp"))
-        .collect();
-    entries.sort_by_key(|e| e.file_name());
-
-    for e in entries {
-        println!("[{}]", e.file_name().to_string_lossy());
-        print!("{}", std::fs::read_to_string(e.path())?);
+    for name in state::instances(state_dir) {
+        println!("[{}]", name);
+        print!("{}", std::fs::read_to_string(state_dir.join(&name))?);
     }
 
     Ok(())

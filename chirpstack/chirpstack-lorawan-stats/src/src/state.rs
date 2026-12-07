@@ -127,6 +127,28 @@ impl State {
     }
 }
 
+/// Returns the path of the history file of the given instance.
+pub fn history_path(state_dir: &Path, instance: &str) -> std::path::PathBuf {
+    state_dir.join(format!("{}.history.json", instance))
+}
+
+/// Returns the (sorted) instance names, based on the state files in the
+/// state directory (files without extension).
+pub fn instances(state_dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = fs::read_dir(state_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| !n.contains('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

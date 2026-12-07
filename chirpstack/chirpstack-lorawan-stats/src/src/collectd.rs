@@ -34,29 +34,18 @@ pub fn run(state_dir: &Path) -> Result<()> {
     let stale_secs = (3 * interval_secs).max(MIN_STALE_SECS);
 
     loop {
-        if let Ok(entries) = fs::read_dir(state_dir) {
-            let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-            entries.sort_by_key(|e| e.file_name());
+        for name in state::instances(state_dir) {
+            let Ok(content) = fs::read_to_string(state_dir.join(&name)) else {
+                continue;
+            };
 
-            for e in entries {
-                let Ok(name) = e.file_name().into_string() else {
-                    continue;
-                };
-                if name.ends_with(".tmp") {
-                    continue;
-                }
-                let Ok(content) = fs::read_to_string(e.path()) else {
-                    continue;
-                };
+            let s = State::from_kv(&content);
+            if state::now().saturating_sub(s.updated_at) > stale_secs {
+                continue;
+            }
 
-                let s = State::from_kv(&content);
-                if state::now().saturating_sub(s.updated_at) > stale_secs {
-                    continue;
-                }
-
-                for line in putval(&host, &name, interval_secs, &s) {
-                    println!("{}", line);
-                }
+            for line in putval(&host, &name, interval_secs, &s) {
+                println!("{}", line);
             }
         }
 

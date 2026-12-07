@@ -1,0 +1,11 @@
+{
+	"luci-app-chirpstack-lorawan-stats": {
+		"description": "Grant access to the LoRaWAN statistics",
+		"read": {
+			"ubus": {
+				"lorawan-stats": [ "get" ]
+			},
+			"uci": [ "chirpstack-concentratord" ]
+		}
+	}
+}

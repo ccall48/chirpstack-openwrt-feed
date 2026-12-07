@@ -2,13 +2,21 @@
 
 LoRaWAN usage statistics for ChirpStack Gateway OS:
 
-* Active devices (unique DevAddrs seen in the last hour and in the last 24 hours)
+* Active devices (unique DevAddrs seen in the last hour and in the last 24
+  hours) and busy devices (an average of 1 uplink every minute over the last
+  10 minutes)
 * Uplink and downlink airtime (time-on-air in ms, and % of wall-clock time)
-* Uplink (CRC OK) and downlink (emitted) packets
+* Uplink (CRC OK) and downlink (emitted) packets, per data-rate
+* Uplink airtime per channel, and uplink SNR / RSSI distribution
 
-The statistics are shown in LuCI under **Status → Statistics → Graphs →
-LoRaWAN**. They are also sent to ChirpStack as gateway stats metadata, which
-appears in the gateway properties.
+The statistics are shown in three places:
+
+* **ChirpStack → LoRaWAN Statistics**: a dashboard with packet / device
+  counters, a channel usage heatmap, SNR / RSSI histograms and uplink /
+  downlink traffic (packets and airtime per DR) over the last 1 – 24 hours.
+* **Status → Statistics → Graphs → LoRaWAN**: collectd / RRD graphs (long-term
+  history of active devices, airtime and packets).
+* ChirpStack gateway properties (stats metadata, MQTT forwarder only).
 
 ## How it works
 
@@ -19,12 +27,13 @@ appears in the gateway properties.
    ├──────────────────────────────► chirpstack-mqtt-forwarder ──► ChirpStack
    ▼
  chirpstack-lorawan-stats daemon      (procd service, root)
+   │  uplink frames + GatewayStats events
    │  writes /var/run/chirpstack-lorawan-stats/<instance>
-   ▼
- chirpstack-lorawan-stats collectd    (collectd exec plugin, nobody:nogroup)
-   │  PUTVAL ...
-   ▼
- collectd RRD ──► luci-app-statistics (lorawan.js graph definition)
+   │         /var/run/chirpstack-lorawan-stats/<instance>.history.json
+   ├──► chirpstack-lorawan-stats collectd  (collectd exec plugin, nobody)
+   │      PUTVAL ... ──► collectd RRD ──► Statistics → Graphs → LoRaWAN
+   └──► chirpstack-lorawan-stats rpcd      (ubus object "lorawan-stats")
+          ──► ChirpStack → LoRaWAN Statistics (LuCI view)
 ```
 
 ### Concentratord patch
@@ -71,6 +80,7 @@ subcommands:
   per `COLLECTD_INTERVAL` and prints collectd `PUTVAL` lines. Data older than
   3× the interval, with a minimum of 120 s, is skipped, so the graphs show a
   gap when Concentratord is not running.
+* `rpcd`: rpcd exec plugin (`/usr/libexec/rpcd/lorawan-stats`), see below.
 * `print`: prints the current state files, for debugging.
 
 The work is split into two processes because the collectd exec plugin refuses
@@ -89,6 +99,42 @@ collectd values, under plugin `lorawan` (`lorawan-<instance>` for slots):
 The airtime graph shows the derive rate (ms/s) divided by 10, which gives a
 percentage.
 
+### Dashboard history
+
+Besides the stats events, the daemon also decodes every uplink frame
+published by Concentratord (frames with a bad CRC are ignored). It keeps a
+per-minute history of the last 24 hours in memory:
+
+* uplinks per modulation: packets and airtime (time-on-air calculated from
+  the modulation parameters and PHYPayload size, same formulas as the
+  Concentratord patch)
+* uplink airtime per frequency (channel usage heatmap)
+* SNR (≤ -15, ≤ -10, … ≤ 15, > 15 dB) and RSSI (≤ -140, ≤ -120, … ≤ -40,
+  > -40 dBm) histograms
+* downlinks per modulation, from `tx_packets_per_modulation` of the stats
+  event. The downlink airtime of the interval (`tx_airtime_ms_total` delta)
+  is divided over the modulations, weighted by an estimated time-on-air. This
+  is exact when all downlinks of an interval use the same modulation (the
+  common case).
+
+Active and busy devices are tracked per DevAddr (data uplinks only). The
+history is written to `<instance>.history.json` every 30 seconds (and
+re-loaded when the daemon restarts). It lives in RAM (`/var/run`) and starts
+again after a reboot.
+
+The `lorawan-stats` ubus object has a single method:
+
+```sh
+ubus call lorawan-stats get '{"span": 7200}'   # optional: "instance"
+```
+
+It returns the counters, the instance names and the history of the last
+`span` seconds, down-sampled to at most 240 points (step of 1, 2, 5, 10, 15,
+30 or 60 minutes). The dashboard maps modulations to data-rates using the
+region configured in `chirpstack-concentratord` (e.g. AU915: SF12BW125 =
+DR0, SF8BW500 = DR6 for uplinks and DR12 for downlinks). Unknown modulations
+are shown by their modulation name.
+
 ## Installed files
 
 | Path | Purpose |
@@ -97,14 +143,21 @@ percentage.
 | `/etc/init.d/chirpstack-lorawan-stats` | procd service (`daemon`) |
 | `/etc/uci-defaults/90-configure-chirpstack-lorawan-stats` | Enables `luci_statistics.collectd_exec` and adds the exec input (idempotent) |
 | `/www/luci-static/resources/statistics/rrdtool/definitions/lorawan.js` | LuCI Statistics graph definition |
+| `/www/luci-static/resources/view/chirpstack/lorawan-stats.js` | LoRaWAN Statistics dashboard (LuCI view) |
+| `/usr/libexec/rpcd/lorawan-stats` | rpcd exec plugin (ubus object `lorawan-stats`) |
+| `/usr/share/rpcd/acl.d/luci-app-chirpstack-lorawan-stats.json` | ACL: ubus `lorawan-stats.get`, uci `chirpstack-concentratord` (read) |
+| `/usr/share/luci/menu.d/luci-app-chirpstack-lorawan-stats.json` | Menu entry ChirpStack → LoRaWAN Statistics |
 
 ## Requirements and limitations
 
 * ChirpStack gateway properties only work with the **MQTT forwarder**. The UDP
   forwarder (Semtech UDP protocol) does not carry the stats metadata. The LuCI
   graphs work with either forwarder.
-* The active device count counts DevAddrs, not DevEUIs. It includes every
-  device the gateway hears, including devices on other networks.
+* The active / busy device counts count DevAddrs, not DevEUIs. They include
+  every device the gateway hears, including devices on other networks.
+* The dashboard history and the packet counters reset on reboot (and the
+  counters when the service restarts). The collectd RRD graphs are the
+  long-term history.
 
 ## Verifying on a gateway
 
@@ -113,6 +166,7 @@ percentage.
 chirpstack-lorawan-stats print
 uci show luci_statistics | grep -A3 collectd_exec_input
 ls /tmp/rrd/*/lorawan*/
+ubus call lorawan-stats get '{"span": 600}'
 ```
 
 ## Development

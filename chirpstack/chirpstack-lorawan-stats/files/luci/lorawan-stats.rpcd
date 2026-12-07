@@ -1,0 +1,3 @@
+#!/bin/sh
+# rpcd exec plugin: ubus object "lorawan-stats", used by the LuCI dashboard.
+exec /usr/bin/chirpstack-lorawan-stats rpcd "$@"

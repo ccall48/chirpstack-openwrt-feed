@@ -16,18 +16,22 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use prost::Message;
 
+use crate::history::History;
 use crate::proto;
-use crate::state::State;
+use crate::state::{self, State};
 
 const SOCKET_PREFIX: &str = "concentratord";
 const SOCKET_SUFFIX: &str = "_event";
 const RESCAN_INTERVAL: Duration = Duration::from_secs(30);
 const POLL_TIMEOUT_MS: i64 = 1000;
+const HISTORY_WRITE_INTERVAL: Duration = Duration::from_secs(30);
 
 struct Instance {
     name: String,
     socket: zmq::Socket,
     state: State,
+    history: History,
+    history_written: Instant,
 }
 
 pub fn run(socket_dir: &Path, state_dir: &Path) -> Result<()> {
@@ -57,10 +61,16 @@ pub fn run(socket_dir: &Path, state_dir: &Path) -> Result<()> {
                 socket.connect(&url)?;
                 socket.set_subscribe(b"")?;
 
+                // Keep the history when the daemon is restarted.
+                let history =
+                    History::load(&state::history_path(state_dir, &name)).unwrap_or_default();
+
                 instances.push(Instance {
                     name,
                     socket,
                     state: State::default(),
+                    history,
+                    history_written: Instant::now(),
                 });
             }
         }
@@ -93,17 +103,43 @@ pub fn run(socket_dir: &Path, state_dir: &Path) -> Result<()> {
                 }
             }
         }
+
+        for inst in instances.iter_mut() {
+            if inst.history_written.elapsed() >= HISTORY_WRITE_INTERVAL
+                && let Err(e) = write_history(inst, state_dir)
+            {
+                eprintln!(
+                    "Write history error, instance: {}, error: {:#}",
+                    inst.name, e
+                );
+            }
+        }
     }
+}
+
+fn write_history(inst: &mut Instance, state_dir: &Path) -> Result<()> {
+    inst.history_written = Instant::now();
+    inst.history.update_devices(state::now());
+    inst.history
+        .write(&state::history_path(state_dir, &inst.name))
 }
 
 fn handle_event(inst: &mut Instance, b: &[u8], state_dir: &Path) -> Result<()> {
     let event = proto::Event::decode(b).context("Decode event")?;
 
-    if let Some(proto::event::Event::GatewayStats(stats)) = event.event {
-        inst.state.update(&stats);
-        inst.state
-            .write(&state_dir.join(&inst.name))
-            .context("Write state")?;
+    match event.event {
+        Some(proto::event::Event::GatewayStats(stats)) => {
+            inst.state.update(&stats);
+            inst.state
+                .write(&state_dir.join(&inst.name))
+                .context("Write state")?;
+            inst.history.add_stats(&stats, state::now());
+            write_history(inst, state_dir).context("Write history")?;
+        }
+        Some(proto::event::Event::UplinkFrame(frame)) => {
+            inst.history.add_uplink(&frame, state::now());
+        }
+        None => {}
     }
 
     Ok(())
@@ -170,7 +206,8 @@ mod test {
 
     #[test]
     fn test_daemon_end_to_end() {
-        let base = std::env::temp_dir().join(format!("lorawan-stats-test-{}", std::process::id()));
+        // IPC socket paths are limited to ~100 chars, so don't use TMPDIR.
+        let base = PathBuf::from(format!("/tmp/lorawan-stats-test-{}", std::process::id()));
         let socket_dir = base.join("sockets");
         let state_dir = base.join("state");
         fs::create_dir_all(&socket_dir).unwrap();
@@ -225,6 +262,53 @@ mod test {
         assert_eq!(Some(185), s.rx_airtime_ms_total);
         assert_eq!(Some(62), s.tx_airtime_ms_total);
         assert!(s.rx_packets_total >= 4);
+
+        // Uplinks are added to the history, which is written on every stats
+        // event.
+        let mut phy = vec![0x40, 4, 3, 2, 1];
+        phy.extend_from_slice(&[0; 8]);
+        let uplink = proto::Event {
+            event: Some(proto::event::Event::UplinkFrame(proto::UplinkFrame {
+                phy_payload: phy,
+                tx_info: Some(proto::UplinkTxInfo {
+                    frequency: 916_800_000,
+                    modulation: Some(proto::Modulation {
+                        parameters: Some(proto::modulation::Parameters::Lora(
+                            proto::LoraModulationInfo {
+                                bandwidth: 125000,
+                                spreading_factor: 7,
+                                code_rate: 1,
+                                preamble: 0,
+                            },
+                        )),
+                    }),
+                }),
+                rx_info: Some(proto::UplinkRxInfo {
+                    rssi: -90,
+                    snr: 7.5,
+                    crc_status: 2,
+                }),
+            })),
+        };
+        publisher.send(uplink.encode_to_vec(), 0).unwrap();
+        publisher.send(event.encode_to_vec(), 0).unwrap();
+
+        let history_file = state::history_path(&state_dir, "slot1");
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(10), "no history");
+            if let Some(h) = History::load(&history_file)
+                && h.active_devices == 1
+            {
+                let up = &h.buckets.back().unwrap().up["SF7BW125"];
+                assert_eq!(1, up.p);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // History files are not listed as instances.
+        assert_eq!(vec!["slot1".to_string()], state::instances(&state_dir));
 
         let _ = fs::remove_dir_all(&base);
     }
